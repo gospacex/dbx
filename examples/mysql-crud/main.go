@@ -115,11 +115,19 @@ func main() {
 		fatal(code, "crud", err)
 	}
 
+	if err := runTransactionDemo(ctx, db); err != nil {
+		code := exitBusinessError
+		if isConnectionError(err) {
+			code = exitConnectError
+		}
+		fatal(code, "transaction", err)
+	}
+
 	log.Printf("[INFO] done")
 	// Use `return` (not `os.Exit`) so the deferred shutdown closure
 	// above runs. `os.Exit` skips deferred functions, which means the
-	// BatchSpanProcessor's pending spans (5 CRUD + AutoMigrate) would
-	// sit in its buffer and never reach jaeger — the BatchSpanProcessor
+	// BatchSpanProcessor's pending spans (5 CRUD + AutoMigrate + transaction)
+	// would sit in its buffer and never reach jaeger — the BatchSpanProcessor
 	// default interval is 5s and the example finishes in well under
 	// that, so the process would die before the first batch tick.
 	return
@@ -235,6 +243,100 @@ func runCRUDSequence(ctx context.Context, db *gorm.DB) (err error) {
 	}
 	log.Printf("[INFO] deleted user id=%d (may be no-op)", got.ID+1)
 
+	return nil
+}
+
+// runTransactionDemo demonstrates GORM transaction usage with OTel span.
+// Shows: atomic multi-row insert, rollback on error, nested transactions.
+func runTransactionDemo(ctx context.Context, db *gorm.DB) (err error) {
+	tracer := otel.Tracer("github.com/gospacex/dbx/examples/mysql-crud")
+	ctx, span := tracer.Start(ctx, "user.transaction",
+		trace.WithSpanKind(trace.SpanKindInternal),
+	)
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+
+	// Transaction 1: atomic multi-row insert
+	log.Printf("[INFO] starting transaction demo")
+
+	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Insert 3 users in a single transaction
+		users := []User{
+			{Name: "bob", Age: 25},
+			{Name: "charlie", Age: 35},
+			{Name: "dave", Age: 40},
+		}
+		if err := tx.Create(&users).Error; err != nil {
+			return fmt.Errorf("transaction insert failed: %w", err)
+		}
+		log.Printf("[INFO] inserted %d users in transaction", len(users))
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("transaction 1 failed: %w", err)
+	}
+
+	// Transaction 2: rollback on business error.
+	// Insert user1 then return a business error to trigger rollback.
+	// This mirrors production patterns where a validation/rule failure
+	// must roll back a partially-applied transaction. We verify the
+	// rollback by counting rows afterwards, so the demo proves the
+	// insert was undone rather than just logging an error.
+	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// First insert succeeds.
+		user1 := User{Name: "eve", Age: 28}
+		if err := tx.Create(&user1).Error; err != nil {
+			return fmt.Errorf("insert user1 failed: %w", err)
+		}
+		log.Printf("[INFO] inserted user1 id=%d, now triggering rollback", user1.ID)
+		// Return a business error to force rollback of the eve insert.
+		return errors.New("simulated business rule violation")
+	})
+	if err == nil {
+		return errors.New("transaction 2: expected business error, got nil")
+	}
+	log.Printf("[INFO] transaction rollback demonstrated: %v", err)
+	// Verify the rollback: no eve rows should persist.
+	var count int64
+	if qErr := db.WithContext(ctx).Model(&User{}).Where("name = ?", "eve").Count(&count).Error; qErr != nil {
+		return fmt.Errorf("verify rollback: %w", qErr)
+	}
+	if count > 0 {
+		return fmt.Errorf("rollback verification failed: %d eve rows persisted", count)
+	}
+	log.Printf("[INFO] rollback verified: no eve rows persisted")
+
+	// Transaction 3: nested transaction (savepoint)
+	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Outer transaction
+		user1 := User{Name: "frank", Age: 45}
+		if err := tx.Create(&user1).Error; err != nil {
+			return fmt.Errorf("outer insert failed: %w", err)
+		}
+
+		// Nested transaction (savepoint)
+		if err := tx.Transaction(func(nestedTx *gorm.DB) error {
+			user2 := User{Name: "grace", Age: 38}
+			if err := nestedTx.Create(&user2).Error; err != nil {
+				return fmt.Errorf("nested insert failed: %w", err)
+			}
+			return nil
+		}); err != nil {
+			return fmt.Errorf("nested transaction failed: %w", err)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("transaction 3 failed: %w", err)
+	}
+
+	log.Printf("[INFO] transaction demo completed")
 	return nil
 }
 

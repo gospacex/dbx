@@ -48,12 +48,13 @@ type SQLConfig struct {
 	// switch is not a no-op: without a provider every span is dropped by the
 	// noop tracer that otel installs by default.
 	//
-	// Ordering is decided by ExtractTracingAndApply's first-init-wins rule,
-	// which is scoped to that function: a TracerProvider dbx created earlier
-	// is kept and Tracing is ignored, but a provider the host application
-	// installed directly via otel.SetTracerProvider is NOT detected, and dbx
-	// will replace it. Applications that own the global provider should
-	// therefore leave enable_trace off and install the callbacks themselves.
+	// Ordering is decided by ExtractTracingAndApply: it is first-init-wins for
+	// providers dbx created, but it now also detects a real SDK
+	// TracerProvider the host application installed via otel.SetTracerProvider
+	// and reuses it instead of replacing it (provider and propagator are left
+	// untouched). When dbx does provision its own provider,
+	// ShutdownTracerProvider restores the host's previous provider/propagator
+	// before shutting down dbx's own provider.
 	EnableTrace bool
 	// Tracing carries the xmiddleware.sqlx.databases.<name>.tracing
 	// sub-section (exporter/endpoint/sampler/...). Nil when neither
@@ -61,17 +62,6 @@ type SQLConfig struct {
 	// defaulting of exporter/endpoint happens in OpenFromConfigx via
 	// TracingConfig.Validate, so ReadConfigFromConfigx stays non-failing.
 	Tracing *config.TracingConfig
-
-	// HealthCheck, when enabled, is served by (*gorm.DB).DB().PingContext;
-	// dbx does not run a background pinger (see FEATURE_MATRIX.md).
-	HealthCheck HealthCheckConfig
-}
-
-// HealthCheckConfig mirrors the health_check sub-section of the contract.
-type HealthCheckConfig struct {
-	Enabled  bool
-	Interval time.Duration
-	Timeout  time.Duration
 }
 
 // ReadConfigFromConfigx reads dbx config from a configx handle.
@@ -97,9 +87,6 @@ func ReadConfigFromConfigx(cfg configx.Config, name string) *SQLConfig {
 		LogLevel:        cfg.GetString(prefix + ".log_level"),
 		EnableTrace:     cfg.GetBool(prefix + ".enable_trace"),
 	}
-	c.HealthCheck.Enabled = cfg.GetBool(prefix + ".health_check.enabled")
-	c.HealthCheck.Interval = cfg.GetDuration(prefix + ".health_check.interval")
-	c.HealthCheck.Timeout = cfg.GetDuration(prefix + ".health_check.timeout")
 	// The tracing sub-section wins over the legacy enable_trace boolean,
 	// matching config.TracingFromConfigx. Deriving EnableTrace from the
 	// merged result keeps "install callbacks" and "have a provider" in
@@ -160,7 +147,9 @@ func dsnScheme(dsn string) string {
 // jaeger defaults from TracingConfig.Validate) is applied to the global OTel
 // TracerProvider before the connection is opened, so the SQL statements
 // issued later do enter the call chain. ExtractTracingAndApply is
-// first-init-wins, so a provider installed earlier by the caller wins.
+// first-init-wins for dbx's own provider, and reuses (never replaces) a real
+// SDK TracerProvider the caller installed earlier; ShutdownTracerProvider
+// restores that saved provider/propagator before shutting down dbx's own.
 //
 // Callers MUST defer ShutdownTracerProvider(ctx) before application exit
 // to flush pending spans and release resources when tracing is enabled.

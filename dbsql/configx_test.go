@@ -218,9 +218,6 @@ func TestReadConfigFromConfigx_AlignedWithContract(t *testing.T) {
 	if sc.EnableTrace {
 		t.Error("EnableTrace should be false")
 	}
-	if !sc.HealthCheck.Enabled || sc.HealthCheck.Interval != 30*time.Second || sc.HealthCheck.Timeout != 5*time.Second {
-		t.Errorf("HealthCheck = %+v", sc.HealthCheck)
-	}
 }
 
 func TestOpenFromConfigx_SQLite(t *testing.T) {

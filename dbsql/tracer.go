@@ -18,12 +18,20 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var (
-	// globalTP stores the globally registered TracerProvider.
-	// Protected by tpMu for concurrent initialization.
+	// globalTP stores the TracerProvider dbx itself installed into the OTel
+	// global state. Nil when dbx did not provision one (e.g. it is reusing a
+	// provider the host application already registered). Protected by tpMu.
 	globalTP *sdktrace.TracerProvider
+	// prevTP / prevProp capture the OTel global state as it was immediately
+	// before dbx installed globalTP, so ShutdownTracerProvider can restore the
+	// host's setup instead of leaving a shut-down provider installed forever.
+	// Protected by tpMu.
+	prevTP   trace.TracerProvider
+	prevProp propagation.TextMapPropagator
 	tpMu     sync.Mutex
 )
 
@@ -136,8 +144,18 @@ func ExtractTracingAndApply(ctx context.Context, tc *config.TracingConfig) error
 	tpMu.Lock()
 	defer tpMu.Unlock()
 
-	// Idempotency check: skip if already initialized
+	// Idempotency check: skip if dbx already installed its own provider.
 	if globalTP != nil {
+		return nil
+	}
+
+	// #9: 宿主应用可能已经通过 otel.SetTracerProvider 装配了自己的 SDK
+	// provider。此时 dbx 绝不能覆盖它，也不能改它的 propagator，否则宿主
+	// 其它组件的 span 会被转到 dbx 的 exporter 或丢失。检测到这类 provider
+	// 时直接复用：不装配、不接管、不改全局现场；globalTP 保持 nil，因此
+	// ShutdownTracerProvider 也是 no-op，绝不 shutdown 宿主的 provider。
+	curTP := otel.GetTracerProvider()
+	if _, ok := curTP.(*sdktrace.TracerProvider); ok {
 		return nil
 	}
 
@@ -162,6 +180,9 @@ func ExtractTracingAndApply(ctx context.Context, tc *config.TracingConfig) error
 		sdktrace.WithResource(res),
 		sdktrace.WithSampler(sampler),
 	)
+	// 记录装配前的全局现场，供 ShutdownTracerProvider 恢复（此刻才真正接管）。
+	prevTP = curTP
+	prevProp = otel.GetTextMapPropagator()
 	otel.SetTracerProvider(globalTP)
 	otel.SetTextMapPropagator(propagation.TraceContext{})
 
@@ -182,6 +203,17 @@ func ShutdownTracerProvider(ctx context.Context) error {
 		return nil
 	}
 
+	// #9: 仅当 dbx 装配的 provider 仍是当前全局 provider 时才恢复装配前现场，
+	// 避免覆盖宿主在 dbx 之后重新设置的 provider / propagator。
+	if cur, ok := otel.GetTracerProvider().(*sdktrace.TracerProvider); ok && cur == globalTP {
+		if prevTP != nil {
+			otel.SetTracerProvider(prevTP)
+		}
+		if prevProp != nil {
+			otel.SetTextMapPropagator(prevProp)
+		}
+	}
+
 	// OTel SDK Shutdown already flushes the batch span processor and
 	// shuts down the exporter, so a separate ForceFlush is unnecessary.
 	if err := globalTP.Shutdown(ctx); err != nil {
@@ -189,6 +221,8 @@ func ShutdownTracerProvider(ctx context.Context) error {
 	}
 
 	globalTP = nil
+	prevTP = nil
+	prevProp = nil
 	return nil
 }
 
